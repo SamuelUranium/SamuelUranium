@@ -1,0 +1,48 @@
+name: Carte de stats
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # chaque jour vers 4 h, heure de Paris
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["card/**", ".github/workflows/stats.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stats-card
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tests
+        run: python3 -m unittest discover -s card
+
+      - name: Générer la carte
+        env:
+          STATS_TOKEN: ${{ secrets.STATS_TOKEN }}
+        run: |
+          if [ -z "$STATS_TOKEN" ]; then
+            echo "::warning::Secret STATS_TOKEN absent : la carte n'est pas régénérée."
+            exit 0
+          fi
+          python3 card/stats_card.py --out stats.svg
+
+      - name: Publier la carte
+        run: |
+          git add stats.svg
+          if git diff --cached --quiet; then
+            echo "Carte inchangée."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: mise à jour de la carte de stats"
+          git push
