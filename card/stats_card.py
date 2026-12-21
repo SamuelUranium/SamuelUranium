@@ -1,10 +1,14 @@
 """Carte de stats de code pour le profil GitHub de SamuelUranium.
 
-Lit les repos du compte (publics et privés, forks exclus) et écrit une carte
-SVG qui ne contient que des agrégats. Aucun nom de repo n'apparaît, ni dans la
-carte ni dans les logs : les logs d'Actions d'un repo public sont publics.
+Parcourt tous les repos accessibles (les miens et ceux de mes organisations,
+publics et privés, forks exclus) et ne compte que MES commits et MES lignes,
+d'après les stats par contributeur de GitHub. La carte ne contient que des
+agrégats. Aucun nom de repo ni d'organisation n'apparaît, ni dans la carte ni
+dans les logs : les logs d'Actions d'un repo public sont publics.
 
-Usage : STATS_TOKEN=<token lecture seule> python card/stats_card.py --out stats.svg
+Usage : STATS_TOKEN=<token perso> STATS_TOKEN_ORG=<token organisation> \\
+        python card/stats_card.py --out stats.svg
+Un token fine-grained ne couvre qu'un propriétaire, d'où deux tokens (lecture seule).
 """
 from __future__ import annotations
 
@@ -32,10 +36,11 @@ HAIRLINE = "#232b26"
 AXIS = "#3a443e"
 ACCENT = "#a3e05a"
 
-# Couleurs des langages. Ordre validé (séparation daltonisme entre voisins,
-# contraste 3:1) sur SURFACE. Chaque langage garde sa couleur quel que soit son rang.
-PALETTE = ("#e76624", "#338ced", "#d28e05", "#00a888", "#9887ef")
-PREFERRED = {"HTML": 0, "TypeScript": 1, "JavaScript": 2, "Shell": 3, "CSS": 4}
+# Couleurs des langages, attribuées par position dans la barre (du plus gros au
+# plus petit). Cet ordre est validé sur SURFACE : voisins distincts en vision
+# normale et pour les daltoniens, contraste 3:1. Une couleur fixe par langage ne
+# le garantissait pas : selon les parts, deux teintes proches se retrouvaient côte à côte.
+PALETTE = ("#e24d8b", "#d28e05", "#338ced", "#00a888", "#9887ef")
 OTHER_COLOR = "#5d6660"
 NAMED_LANGUAGES = len(PALETTE)
 
@@ -47,13 +52,13 @@ REPOS_QUERY = """
 query($cursor: String) {
   viewer {
     login
-    repositories(first: 50, after: $cursor, ownerAffiliations: OWNER, isFork: false) {
+    repositories(first: 50, after: $cursor, isFork: false,
+                 affiliations: [OWNER, ORGANIZATION_MEMBER, COLLABORATOR],
+                 ownerAffiliations: [OWNER, ORGANIZATION_MEMBER, COLLABORATOR]) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        name
         nameWithOwner
         languages(first: 50) { edges { size node { name } } }
-        defaultBranchRef { target { ... on Commit { history { totalCount } } } }
       }
     }
   }
@@ -104,11 +109,11 @@ class GitHubAPI:
 
 @dataclass
 class Stats:
-    lines: int                       # lignes ajoutées moins lignes supprimées, depuis le début
-    commits: int                     # commits sur la branche par défaut
-    repos: int
-    languages: dict[str, int]        # octets de code par langage (GitHub Linguist)
-    monthly: list[tuple[str, int]]   # ("AAAA-MM", lignes modifiées), du plus ancien au plus récent
+    lines: int                       # mes lignes ajoutées moins supprimées, depuis le début
+    commits: int                     # mes commits sur les branches par défaut
+    repos: int                       # repos où j'ai au moins un commit
+    languages: dict[str, int]        # octets de code par langage (Linguist) de ces repos
+    monthly: list[tuple[str, int]]   # ("AAAA-MM", mes lignes modifiées), du plus ancien au plus récent
 
 
 @dataclass
@@ -129,28 +134,28 @@ def fetch_repos(api) -> tuple[str, list[dict]]:
         cursor = page["pageInfo"]["endCursor"]
 
 
-def fetch_weeks(api, full_names: list[str], sleep, attempts: int = 12, delay: float = 5) -> dict[str, list]:
-    """Stats hebdo [horodatage, ajouts, suppressions] de chaque repo.
+def fetch_contributors(api, full_names: list[str], sleep, attempts: int = 12, delay: float = 5) -> dict[str, list]:
+    """Stats hebdo par contributeur ({w, a, d, c}) de chaque repo.
 
     GitHub répond 202 tant qu'il calcule : on réessaie. On échoue plutôt que de
     publier des chiffres incomplets ; l'ancienne carte reste alors en place.
     """
-    weeks, pending = {}, list(full_names)
+    stats, pending = {}, list(full_names)
     for _ in range(attempts):
         busy = []
         for name in pending:
-            status, data = api.rest(f"/repos/{name}/stats/code_frequency")
+            status, data = api.rest(f"/repos/{name}/stats/contributors")
             if status == 202:
                 busy.append(name)
             elif status == 200:
-                weeks[name] = data or []
+                stats[name] = data if isinstance(data, list) else []
             elif status in (204, 422):   # repo vide, ou trop gros pour ces stats
-                weeks[name] = []
+                stats[name] = []
             else:
                 raise ApiError(f"stats de code refusées (HTTP {status})")
         pending = busy
         if not pending:
-            return weeks
+            return stats
         sleep(delay)
     raise ApiError(f"GitHub calcule encore les stats de {len(pending)} repo(s), réessayer plus tard")
 
@@ -160,30 +165,45 @@ def last_months(today: dt.date, count: int) -> list[str]:
     return [f"{i // 12}-{i % 12 + 1:02d}" for i in range(now - count + 1, now + 1)]
 
 
-def collect(api, today: dt.date, sleep=time.sleep) -> Stats:
-    login, repos = fetch_repos(api)
-    repos = [r for r in repos if r["name"].lower() != login.lower()]   # pas le repo de profil
-    weeks = fetch_weeks(api, [r["nameWithOwner"] for r in repos], sleep)
+def collect(apis, today: dt.date, sleep=time.sleep) -> Stats:
+    """Agrège mes contributions sur tous les repos visibles par au moins un token."""
+    login, seen = None, {}                      # nameWithOwner -> (api qui le voit, repo)
+    for api in apis:
+        viewer, repos = fetch_repos(api)
+        if login and viewer.lower() != login.lower():
+            raise ApiError("les tokens ne sont pas ceux du même compte GitHub")
+        login = viewer
+        for repo in repos:
+            seen.setdefault(repo["nameWithOwner"], (api, repo))
+    seen.pop(next((k for k in seen if k.lower() == f"{login}/{login}".lower()), None), None)  # repo de profil
 
-    commits, languages = 0, {}
-    for repo in repos:
-        target = (repo.get("defaultBranchRef") or {}).get("target") or {}
-        commits += (target.get("history") or {}).get("totalCount", 0)
+    contributors = {}
+    for api in apis:
+        contributors.update(fetch_contributors(api, [k for k, (a, _) in seen.items() if a is api], sleep))
+
+    commits = lines = repos = 0
+    languages, per_month = {}, {}
+    for name, (_, repo) in seen.items():
+        weeks = [w for c in contributors.get(name, [])
+                 if ((c.get("author") or {}).get("login") or "").lower() == login.lower()
+                 for w in c["weeks"]]
+        mine = sum(w["c"] for w in weeks)
+        if not mine:
+            continue
+        repos += 1
+        commits += mine
+        for w in weeks:
+            lines += w["a"] - w["d"]
+            if w["a"] or w["d"]:
+                month = dt.datetime.fromtimestamp(w["w"], dt.timezone.utc).strftime("%Y-%m")
+                per_month[month] = per_month.get(month, 0) + w["a"] + w["d"]
         for edge in repo["languages"]["edges"]:
-            name = edge["node"]["name"]
-            languages[name] = languages.get(name, 0) + edge["size"]
+            languages[edge["node"]["name"]] = languages.get(edge["node"]["name"], 0) + edge["size"]
 
-    lines, per_month = 0, {}
-    for history in weeks.values():
-        for stamp, added, removed in history:          # removed est négatif
-            lines += added + removed
-            month = dt.datetime.fromtimestamp(stamp, dt.timezone.utc).strftime("%Y-%m")
-            per_month[month] = per_month.get(month, 0) + added - removed
-
-    stats = Stats(lines=lines, commits=commits, repos=len(repos), languages=languages,
+    stats = Stats(lines=lines, commits=commits, repos=repos, languages=languages,
                   monthly=[(m, per_month.get(m, 0)) for m in last_months(today, 12)])
-    print(f"Carte : {stats.repos} repos, {stats.commits} commits, "
-          f"{stats.lines} lignes, {len(stats.languages)} langages.")
+    print(f"Carte : {stats.repos} repos avec mes commits sur {len(seen)} examinés, "
+          f"{stats.commits} commits, {stats.lines} lignes, {len(stats.languages)} langages.")
     return stats
 
 
@@ -193,11 +213,7 @@ def language_rows(languages: dict[str, int]) -> list[LanguageRow]:
         return []
     ranked = sorted(languages.items(), key=lambda kv: (-kv[1], kv[0]))
     named = ranked if len(ranked) <= NAMED_LANGUAGES else ranked[:NAMED_LANGUAGES]
-    taken = {PREFERRED[name] for name, _ in named if name in PREFERRED}
-    free = [slot for slot in range(len(PALETTE)) if slot not in taken]
-    rows = [LanguageRow(name, size / total * 100,
-                        PALETTE[PREFERRED[name] if name in PREFERRED else free.pop(0)])
-            for name, size in named]
+    rows = [LanguageRow(name, size / total * 100, PALETTE[i]) for i, (name, size) in enumerate(named)]
     rest = sum(size for _, size in ranked[len(named):])
     if rest:
         rows.append(LanguageRow("Autres", rest / total * 100, OTHER_COLOR))
@@ -279,7 +295,7 @@ def _header(today: dt.date) -> str:
         _text(PAD + 6, 41, "92", size=9),
         _text(PAD + 24, 63, "U", size=22, fill=ACCENT, weight=700, anchor="middle"),
         _text(PAD + 64, 48, "SamuelUranium", size=17, fill=INK, weight=600),
-        _text(PAD + 64, 68, "Stats de code · repos publics et privés · forks exclus"),
+        _text(PAD + 64, 68, "Stats de code · repos perso et d'organisation, privés inclus · forks exclus"),
         _text(W - PAD, 48, f"Mis à jour le {today:%d/%m/%Y}", anchor="end"),
         f'<line x1="{PAD}" y1="100" x2="{W - PAD}" y2="100" stroke="{HAIRLINE}"/>',
     ])
@@ -422,13 +438,13 @@ def main() -> int:
     parser.add_argument("--out", default="stats.svg")
     args = parser.parse_args()
 
-    token = os.environ.get("STATS_TOKEN")
-    if not token:
+    tokens = [os.environ.get(k) for k in ("STATS_TOKEN", "STATS_TOKEN_ORG")]
+    if not any(tokens):
         print("STATS_TOKEN manquant.", file=sys.stderr)
         return 1
     today = dt.date.today()
     try:
-        stats = collect(GitHubAPI(token), today)
+        stats = collect([GitHubAPI(t) for t in tokens if t], today)
     except (ApiError, urllib.error.URLError, TimeoutError) as err:
         print(f"Échec : {err}", file=sys.stderr)
         return 1

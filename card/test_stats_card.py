@@ -13,28 +13,33 @@ def ts(year, month, day):
     return int(dt.datetime(year, month, day, tzinfo=dt.timezone.utc).timestamp())
 
 
-class FakeAPI:
-    """Imite GitHubAPI : une page GraphQL, puis code_frequency (202 la première fois)."""
+def week(stamp, added, deleted, commits):
+    return {"w": stamp, "a": added, "d": deleted, "c": commits}
 
-    def __init__(self, repos, weeks, busy_once=()):
-        self.repos, self.weeks, self.busy = repos, weeks, set(busy_once)
+
+def author(login, *weeks):
+    return {"author": {"login": login} if login else None, "total": sum(w["c"] for w in weeks), "weeks": list(weeks)}
+
+
+class FakeAPI:
+    """Imite GitHubAPI : une page GraphQL, puis stats/contributors (202 la première fois)."""
+
+    def __init__(self, repos, contributors, busy_once=(), login="Me"):
+        self.repos, self.contributors, self.busy, self.login = repos, contributors, set(busy_once), login
 
     def graphql(self, query, variables):
-        nodes = [{
-            "nameWithOwner": f"me/{name}",
-            "name": name,
-            "languages": {"edges": [{"size": s, "node": {"name": l}} for l, s in langs.items()]},
-            "defaultBranchRef": {"target": {"history": {"totalCount": commits}}} if commits is not None else None,
-        } for name, commits, langs in self.repos]
-        return {"viewer": {"login": "me", "repositories": {
+        nodes = [{"nameWithOwner": full,
+                  "languages": {"edges": [{"size": s, "node": {"name": l}} for l, s in langs.items()]}}
+                 for full, langs in self.repos]
+        return {"viewer": {"login": self.login, "repositories": {
             "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}
 
     def rest(self, path):
-        name = path.split("/")[3]
-        if name in self.busy:
-            self.busy.discard(name)
+        full = "/".join(path.split("/")[2:4])
+        if full in self.busy:
+            self.busy.discard(full)
             return 202, None
-        return (200, self.weeks[name]) if name in self.weeks else (204, None)
+        return (200, self.contributors[full]) if full in self.contributors else (204, None)
 
 
 class Formatting(unittest.TestCase):
@@ -72,10 +77,11 @@ class Languages(unittest.TestCase):
         self.assertAlmostEqual(sum(r.share for r in rows), 100.0)
         self.assertEqual(rows[-1].color, sc.OTHER_COLOR)
 
-    def test_color_follows_language_not_rank(self):
-        a = {r.name: r.color for r in sc.language_rows({"HTML": 10, "TypeScript": 5})}
-        b = {r.name: r.color for r in sc.language_rows({"TypeScript": 10, "HTML": 5})}
-        self.assertEqual(a, b)
+    def test_neighbours_in_the_bar_always_follow_the_validated_order(self):
+        # Orange (HTML) collé au jaune (JS) était illisible : les couleurs suivent la position.
+        rows = sc.language_rows({"HTML": 600, "JavaScript": 500, "TypeScript": 300,
+                                 "CLLE": 200, "RPGLE": 100, "Go": 1})
+        self.assertEqual([r.color for r in rows[:5]], list(sc.PALETTE))
 
     def test_unknown_languages_get_distinct_free_colors(self):
         rows = sc.language_rows({"Go": 5, "Rust": 4, "Lua": 3, "Zig": 2, "Nim": 1})
@@ -88,43 +94,70 @@ class Languages(unittest.TestCase):
 
 
 class Collect(unittest.TestCase):
-    def setUp(self):
-        self.api = FakeAPI(
-            repos=[("app", 40, {"TypeScript": 900, "CSS": 100}),
-                   ("me", 7, {"Markdown": 5}),          # le repo de profil : exclu
-                   ("empty", None, {})],
-            weeks={"app": [[ts(2026, 11, 2), 1000, -200], [ts(2026, 12, 7), 50, -10]],
-                   "me": [[ts(2026, 12, 7), 999, 0]]},
-            busy_once={"app"},
-        )
+    """Seuls MES commits et MES lignes comptent, dans mes repos comme dans ceux d'une organisation."""
 
-    def collect(self):
+    def setUp(self):
+        personal = FakeAPI(
+            repos=[("Me/app", {"TypeScript": 900, "CSS": 100}),
+                   ("Me/Me", {"Markdown": 5}),                  # le repo de profil : exclu
+                   ("Me/empty", {}),
+                   ("Me/unlinked", {"Go": 50})],                # commits sans compte lié : pas les miens
+            contributors={
+                "Me/app": [author("me", week(ts(2026, 11, 2), 1000, 200, 30), week(ts(2026, 12, 7), 50, 10, 10)),
+                           author("dependabot[bot]", week(ts(2026, 12, 7), 7000, 0, 3))],
+                "Me/Me": [author("me", week(ts(2026, 12, 7), 999, 0, 1))],
+                "Me/unlinked": [author(None, week(ts(2026, 12, 7), 400, 0, 4))],
+            },
+            busy_once={"Me/app"},
+        )
+        work = FakeAPI(
+            repos=[("acme/erp", {"RPGLE": 300, "SQL": 100}),
+                   ("Me/app", {"TypeScript": 900, "CSS": 100}),  # vu par les deux tokens : compté une fois
+                   ("acme/not-mine", {"Java": 5000})],
+            contributors={
+                "acme/erp": [author("ME", week(ts(2026, 12, 14), 500, 100, 5)),
+                             author("colleague", week(ts(2026, 12, 14), 90000, 0, 80))],
+                "Me/app": personal.contributors["Me/app"],
+                "acme/not-mine": [author("colleague", week(ts(2026, 12, 14), 10, 0, 1))],
+            },
+        )
+        self.apis = [personal, work]
+
+    def collect(self, apis=None):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            stats = sc.collect(self.api, dt.date(2026, 12, 21), sleep=lambda s: None)
+            stats = sc.collect(apis or self.apis, dt.date(2026, 12, 21), sleep=lambda s: None)
         return stats, out.getvalue()
 
-    def test_aggregates(self):
+    def test_counts_only_my_commits_and_lines(self):
         stats, _ = self.collect()
-        self.assertEqual(stats.repos, 2)
-        self.assertEqual(stats.commits, 40)
-        self.assertEqual(stats.lines, 1000 - 200 + 50 - 10)
-        self.assertEqual(stats.languages, {"TypeScript": 900, "CSS": 100})
+        self.assertEqual(stats.commits, 30 + 10 + 5)
+        self.assertEqual(stats.lines, (1000 - 200) + (50 - 10) + (500 - 100))
         self.assertEqual(dict(stats.monthly)["2026-11"], 1200)
-        self.assertEqual(dict(stats.monthly)["2026-12"], 60)
+        self.assertEqual(dict(stats.monthly)["2026-12"], 60 + 600)
         self.assertEqual(len(stats.monthly), 12)
 
-    def test_logs_never_name_a_repo(self):
+    def test_repos_and_languages_only_where_i_committed(self):
+        stats, _ = self.collect()
+        self.assertEqual(stats.repos, 2)
+        self.assertEqual(stats.languages, {"TypeScript": 900, "CSS": 100, "RPGLE": 300, "SQL": 100})
+
+    def test_logs_never_name_a_repo_or_an_owner(self):
         _, log = self.collect()
-        self.assertNotIn("app", log)
-        self.assertNotIn("empty", log)
+        for secret in ("app", "erp", "acme", "unlinked", "not-mine", "empty"):
+            self.assertNotIn(secret, log)
 
     def test_gives_up_when_github_keeps_computing(self):
-        api = FakeAPI(repos=[("app", 1, {})], weeks={})
+        api = FakeAPI(repos=[("acme/erp", {})], contributors={})
         api.rest = lambda path: (202, None)
         with self.assertRaises(sc.ApiError) as ctx:
-            sc.collect(api, dt.date(2026, 12, 21), sleep=lambda s: None)
-        self.assertNotIn("app", str(ctx.exception))
+            sc.collect([api], dt.date(2026, 12, 21), sleep=lambda s: None)
+        self.assertNotIn("erp", str(ctx.exception))
+        self.assertNotIn("acme", str(ctx.exception))
+
+    def test_tokens_must_belong_to_the_same_account(self):
+        with self.assertRaises(sc.ApiError):
+            self.collect([self.apis[0], FakeAPI(repos=[], contributors={}, login="someone-else")])
 
 
 class Render(unittest.TestCase):

@@ -25,12 +25,16 @@ jobs:
       - name: Tests
         run: python3 -m unittest discover -s card
 
+      # Deux tokens fine-grained en lecture seule : un pour les repos perso,
+      # un pour ceux de l'organisation. Sans l'un des deux, la carte serait
+      # incomplète : on garde alors l'ancienne.
       - name: Générer la carte
         env:
           STATS_TOKEN: ${{ secrets.STATS_TOKEN }}
+          STATS_TOKEN_ORG: ${{ secrets.STATS_TOKEN_ORG }}
         run: |
-          if [ -z "$STATS_TOKEN" ]; then
-            echo "::warning::Secret STATS_TOKEN absent : la carte n'est pas régénérée."
+          if [ -z "$STATS_TOKEN" ] || [ -z "$STATS_TOKEN_ORG" ]; then
+            echo "::warning::Secret STATS_TOKEN ou STATS_TOKEN_ORG absent : la carte n'est pas régénérée."
             exit 0
           fi
           python3 card/stats_card.py --out stats.svg
